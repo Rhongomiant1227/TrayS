@@ -8,6 +8,23 @@
 #include <vector>
 
 static POINT reviewCursor{};
+static UINT reviewWindowDpi = 0;
+static HWND reviewShellTray = NULL;
+static int reviewShellLookupCount = 0;
+static UINT ReviewGetDpiForWindow(HWND)
+{
+    return reviewWindowDpi;
+}
+static HWND WINAPI ReviewFindWindow(LPCWSTR className, LPCWSTR title)
+{
+    if (className && wcscmp(className, L"Shell_TrayWnd") == 0 && reviewShellTray)
+    {
+        ++reviewShellLookupCount;
+        return reviewShellTray;
+    }
+    return FindWindowW(className, title);
+}
+
 static SHORT WINAPI ReviewGetKeyState(int key)
 {
     return key == VK_CONTROL || key == VK_LBUTTON ? (SHORT)0x8000 : 0;
@@ -85,6 +102,9 @@ static DWORD WINAPI ReviewGetWindowThreadProcessId(HWND window, LPDWORD processI
 }
 
 #define GetKeyState ReviewGetKeyState
+#define pGetDpiForWindow ReviewGetDpiForWindow
+#undef FindWindow
+#define FindWindow ReviewFindWindow
 #define GetCursorPos ReviewGetCursorPos
 #define SetWindowPos ReviewSetWindowPos
 #define GetForegroundWindow ReviewGetForegroundWindow
@@ -94,6 +114,8 @@ static DWORD WINAPI ReviewGetWindowThreadProcessId(HWND window, LPDWORD processI
 #define GetWindowThreadProcessId ReviewGetWindowThreadProcessId
 #include "TrayS.cpp"
 #undef GetKeyState
+#undef pGetDpiForWindow
+#undef FindWindow
 #undef GetCursorPos
 #undef SetWindowPos
 #undef GetForegroundWindow
@@ -284,6 +306,89 @@ static void TestLegacyLayout()
     SetMonitorOffset(23, 13);
     AdjustWindowPos();
     CheckRect(-1576, -365, 38, 100);
+}
+
+static void TestDpiChangeKeepsMonitorVisible()
+{
+	SetupLayout(false, false);
+	TraySave.bMonitor = TRUE;
+	SetMonitorOffset(0, 0);
+	hMain = MakeWindow(WS_POPUP);
+	AdjustWindowPos();
+	Check(IsWindowVisible(hTaskBar), "Monitor overlay was not visible before DPI transition");
+	HWND overlayBeforeDpiChange = hTaskBar;
+	reviewWindowDpi = 144;
+	const INT_PTR handled = MainProc(hMain, WM_DPICHANGED, MAKEWPARAM(144, 144), 0);
+	Check(handled == TRUE, "DPI change was not handled by the main window");
+	Check(hTaskBar == overlayBeforeDpiChange && IsWindow(hTaskBar),
+		"DPI change destroyed the monitor overlay instead of repositioning it");
+	Check(IsWindowVisible(hTaskBar), "Monitor overlay stayed hidden after a DPI transition");
+	Check(iDPI == 144, "Monitor layout did not adopt the new display DPI");
+	DestroyWindow(hMain);
+	hMain = NULL;
+	reviewWindowDpi = 0;
+	TraySave.bMonitor = FALSE;
+}
+
+static void TestMissingTaskbarDescendantsKeepOverlayOnDisplay()
+{
+	SetupLayout(false, false);
+	TraySave.bMonitor = TRUE;
+	SetMonitorOffset(0, 0);
+	AdjustWindowPos();
+	Check(IsWindowVisible(hTaskBar), "Monitor overlay was not visible before taskbar rebuild");
+	DestroyWindow(hTaskWnd);
+	hTaskWnd = NULL;
+	hTaskListWnd = NULL;
+	MoveWindow(hTray, -1200, -300, 1200, 40, FALSE);
+	AdjustWindowPos();
+	Check(IsWindowVisible(hTaskBar), "Missing task-list handles hid the monitor overlay");
+	CheckRect(-1200, -294, 180, 28);
+	MoveWindow(hTray, -1200, -300, 40, 900, FALSE);
+	AdjustWindowPos();
+	Check(IsWindowVisible(hTaskBar), "Vertical taskbar rebuild hid the monitor overlay");
+	CheckRect(-1199, -298, 38, 100);
+	hTaskWnd = MakeWindow(WS_CHILD, hTray);
+	hTaskListWnd = MakeWindow(WS_CHILD, hTaskWnd);
+	TraySave.bMonitor = FALSE;
+}
+
+static void TestDisplayChangeRebindsShellTaskbar()
+{
+	SetupLayout(false, false);
+	TraySave.bMonitor = TRUE;
+	SetMonitorOffset(0, 0);
+	hMain = MakeWindow(WS_POPUP);
+	AdjustWindowPos();
+	HWND oldTray = hTray;
+	HWND replacementTray = MakeWindow(WS_POPUP);
+	MoveWindow(replacementTray, -1400, -250, 1400, 40, FALSE);
+	ShowWindow(replacementTray, SW_SHOWNA);
+	reviewShellTray = replacementTray;
+	reviewShellLookupCount = 0;
+	hTaskWnd = NULL;
+	hTaskListWnd = NULL;
+	const INT_PTR handled = MainProc(hMain, WM_DISPLAYCHANGE, 0, 0);
+	Check(handled == TRUE, "Display change was not handled by the main window");
+	Check(reviewShellLookupCount > 0, "Display change did not attempt shell taskbar rediscovery");
+	Check(hTray == replacementTray, "Display change did not rediscover the replacement taskbar");
+	Check(IsWindowVisible(hTaskBar), "Monitor overlay stayed hidden after taskbar rediscovery");
+	RECT recoveredRect{};
+	Check(GetWindowRect(hTaskBar, &recoveredRect), "Recovered monitor rectangle is unavailable");
+	Check(recoveredRect.left == -1400 && recoveredRect.top >= -250 &&
+		recoveredRect.right > recoveredRect.left && recoveredRect.bottom > recoveredRect.top,
+		"Recovered monitor overlay was not positioned on the replacement taskbar");
+	reviewShellTray = NULL;
+	hTaskBar = NULL;
+	DestroyWindow(oldTray);
+	DestroyWindow(replacementTray);
+	hTray = MakeWindow(WS_POPUP);
+	hTaskWnd = MakeWindow(WS_CHILD, hTray);
+	hTaskListWnd = MakeWindow(WS_CHILD, hTaskWnd);
+	hTaskBar = MakeWindow(WS_CHILD, hTray);
+	ShowWindow(hTray, SW_SHOWNA);
+	hMain = NULL;
+	TraySave.bMonitor = FALSE;
 }
 
 static void TestPopupLayout()
@@ -728,6 +833,9 @@ int main()
         { "Calibration capture loss/cancel", TestCaptureLoss },
         { "Independent calibration sliders", TestSliders },
         { "Legacy taskbar on negative monitor origin", TestLegacyLayout },
+		{ "Mixed-DPI transition preserves monitor overlay", TestDpiChangeKeepsMonitorVisible },
+		{ "Taskbar child rebuild preserves monitor overlay", TestMissingTaskbarDescendantsKeepOverlayOnDisplay },
+		{ "Display change rebinds replacement taskbar", TestDisplayChangeRebindsShellTaskbar },
         { "Composition and fullscreen vertical offsets", TestPopupLayout },
 		{ "Borderless fullscreen monitor bounds", TestFullscreenWindowBounds },
 		{ "Stale AppBar fullscreen state recovery", TestStaleAppBarFullscreenRecovery },

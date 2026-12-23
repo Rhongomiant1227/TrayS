@@ -1668,9 +1668,22 @@ static void FinishMonitorCalibration(HWND hWnd)
 	WriteReg();
 }
 
-void GetShellAllWnd()
+BOOL GetShellAllWnd(BOOL waitForShell = TRUE)
 {
-	hTray = NULL;
+	HWND discoveredTray = NULL;
+	const int retryCount = waitForShell ? 50 : 1;
+	for (int retry = 0; retry < retryCount && !IsWindow(discoveredTray); ++retry)
+	{
+		discoveredTray = FindWindow(szShellTray, NULL);
+		if (!IsWindow(discoveredTray) && waitForShell)
+			Sleep(100);
+	}
+	// Keep the last usable handles while Explorer is between instances. The
+	// next refresh can retry without turning a short shell restart into a null
+	// handle state that prevents the monitor window from being repositioned.
+	if (!IsWindow(discoveredTray))
+		return FALSE;
+	hTray = discoveredTray;
 	hReBarWnd = NULL;
 	hStartWnd = NULL;
 	hTrayNotifyWnd = NULL;
@@ -1678,14 +1691,6 @@ void GetShellAllWnd()
 	hTaskListWnd = NULL;
 	hWin11UI = NULL;
 	hTrayClockWnd = NULL;
-	for (int retry = 0; retry < 50 && !IsWindow(hTray); ++retry)
-	{
-		hTray = FindWindow(szShellTray, NULL);
-		if (!IsWindow(hTray))
-			Sleep(100);
-	}
-	if (!IsWindow(hTray))
-		return;
 	// Use descendant enumeration instead of assuming the historical direct
 	// parent/child layout.  Explorer has inserted intermediary XAML hosts on
 	// newer Windows builds, and FindWindowEx may miss the real task-list HWND.
@@ -1716,6 +1721,27 @@ void GetShellAllWnd()
 			TraySave.cMonitorColor[0] = RGB(1, 2, 3);
 	}
 */
+	return TRUE;
+}
+
+// Display topology and per-monitor DPI changes can invalidate taskbar child
+// HWNDs and cached overlay coordinates. Re-discover the shell without waiting
+// on the UI thread, recalculate dimensions, then immediately run the normal
+// placement path so an overlay hidden or left on a removed display can return.
+static BOOL RefreshMonitorLayout(BOOL rediscoverShell, UINT dpi)
+{
+	if (rediscoverShell && !GetShellAllWnd(FALSE))
+		return FALSE;
+	if (!IsWindow(hTray))
+		return FALSE;
+	if (dpi == 0)
+		dpi = pGetDpiForWindow(hTray);
+	if (dpi != 0)
+		iDPI = static_cast<int>(dpi);
+	SetWH();
+	if (TraySave.bMonitor)
+		AdjustWindowPos();
+	return TRUE;
 }
 void CloseTaskBar()
 {
@@ -5233,7 +5259,8 @@ void AdjustWindowPos()//设置信息窗口位置大小
 		bFullScreen = FALSE;
 		g_appBarFullscreenRoot = NULL;
 		g_appBarFullscreenMonitor = NULL;
-		GetShellAllWnd();
+		if (!GetShellAllWnd(FALSE))
+			return;
 		APPBARDATA abd{};
 		abd.cbSize = sizeof(abd);
 		abd.hWnd = hMain;
@@ -5350,13 +5377,10 @@ void AdjustWindowPos()//设置信息窗口位置大小
 		RECT trayrc{};
 		if (!GetWindowRect(hTray, &trayrc))
 			return;
-		// Win11 composition taskbars can temporarily omit the legacy task-list
-		// HWND.  The horizontal composition path can still anchor to the tray
-		// rectangle, so do not suppress the monitor window solely because those
-		// optional legacy handles are absent.  Vertical/legacy paths below retain
-		// their own GetWindowRect checks and fail closed.
-		if (!TraySave.bMonitorFloat && (!IsWindow(hTaskWnd) || !IsWindow(hTaskListWnd)) && !hWin11UI)
-			return;
+		// Explorer may have destroyed/recreated task-list descendants during a
+		// display or taskbar layout change. Keep positioning from Shell_TrayWnd's
+		// rectangle while those child HWNDs are unavailable so the overlay cannot
+		// remain at coordinates belonging to the previous display layout.
 		if (trayrc.right - trayrc.left > trayrc.bottom - trayrc.top)
 			VTray = FALSE;
 		else
@@ -5514,13 +5538,11 @@ void AdjustWindowPos()//设置信息窗口位置大小
 		else
 		{
 			int ntop;
-			// A composition-only vertical taskbar may not expose the legacy
-			// MSTaskSwWClass window.  The taskbar rectangle is a safe anchor in
-			// that case; legacy layouts still fail closed if their task window
-			// disappears during an Explorer restart.
+			// Use the taskbar rectangle when its task-list descendant is temporarily
+			// absent. Explorer can replace these HWNDs while rebuilding a taskbar
+			// after a topology change, and the main monitor should stay on-screen.
 			RECT taskrc = trayrc;
-			if (!GetWindowRect(hTaskWnd, &taskrc) && !hWin11UI)
-				return;
+			GetWindowRect(hTaskWnd, &taskrc);
 			if (TraySave.bMonitorLeft)
 				ntop = taskrc.top+2;
 			else
@@ -8313,24 +8335,39 @@ INT_PTR CALLBACK MainProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lParam)
 			FreeTraySUpdateMessage(update, TRUE);
 	}
 	break;
-	case 0x02e0://WM_DPICHANGED:
+	case WM_DISPLAYCHANGE:
+	case WM_DEVICECHANGE:
+		// The monitor/primary-display topology may have changed while Explorer
+		// retained or rebuilt its taskbar tree. Device notifications cover display
+		// arrival/removal paths that do not emit a separate geometry notification.
+		// Rebind its HWNDs and immediately recompute the overlay's position and
+		// visibility.
+		if (!RefreshMonitorLayout(TRUE, 0))
+			SetTimer(hDlg, 3001, 1000, NULL);
+		else
+			KillTimer(hDlg, 3001);
+		return TRUE;
+	case WM_DPICHANGED:
 	{
-		iDPI = LOWORD(wParam);
-		DestroyWindow(hTime);
-		DestroyWindow(hTaskBar);
-		Sleep(1000);
-		SetWH();
+		const UINT dpi = LOWORD(wParam);
+		if (dpi != 0)
+			iDPI = static_cast<int>(dpi);
+		// Keep the existing overlay HWND alive. Destroying it here left the
+		// monitor absent until a later timer tick and blocked the message loop
+		// for one second on every mixed-DPI display transition.
+		RefreshMonitorLayout(FALSE, dpi);
 /*
 		bRealClose = TRUE;
 		bResetRun = TRUE;
 		PostQuitMessage(0);
 */
 	}
-	break;
+	return TRUE;
 	case WM_CLOSE:
 	{
 		KillTimer(hDlg, 6);
 		KillTimer(hDlg, 3);
+		KillTimer(hDlg, 3001);
 		KillTimer(hDlg, TRAYS_UPDATE_START_TIMER);
 		KillTimer(hDlg, TRAYS_UPDATE_PERIOD_TIMER);
 		SendMessage(hReBarWnd, WM_SETREDRAW, TRUE, 0);
@@ -8363,6 +8400,13 @@ INT_PTR CALLBACK MainProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lParam)
 		{
 			KillTimer(hDlg,wParam);
 			bSetting = TRUE;
+		}
+		else if (wParam == 3001)
+		{
+			if (RefreshMonitorLayout(TRUE, 0))
+				KillTimer(hDlg, 3001);
+			else
+				SetTimer(hDlg, 3001, 1000, NULL);
 		}
 		else if(wParam==3000)
 			GetShellAllWnd();
