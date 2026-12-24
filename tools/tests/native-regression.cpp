@@ -25,6 +25,11 @@ static HWND WINAPI ReviewFindWindow(LPCWSTR className, LPCWSTR title)
     return FindWindowW(className, title);
 }
 
+
+static HWND reviewPositionWindow = NULL;
+static POINT reviewLastPosition{};
+static BOOL reviewPositionObserved = FALSE;
+static BOOL reviewRouteTaskbarPaintMessages = FALSE;
 static SHORT WINAPI ReviewGetKeyState(int key)
 {
     return key == VK_CONTROL || key == VK_LBUTTON ? (SHORT)0x8000 : 0;
@@ -37,6 +42,11 @@ static BOOL WINAPI ReviewGetCursorPos(LPPOINT point)
 static BOOL WINAPI ReviewSetWindowPos(HWND window, HWND after, int x, int y, int width, int height, UINT flags)
 {
     // Keep test windows hidden even when the product asks to show its overlay.
+    if (window == reviewPositionWindow)
+    {
+        reviewLastPosition = { x, y };
+        reviewPositionObserved = !(flags & SWP_NOMOVE);
+    }
     return SetWindowPos(window, after, x, y, width, height, flags & ~SWP_SHOWWINDOW);
 }
 
@@ -49,6 +59,7 @@ static HWND reviewWindowedApp = NULL;
 static HWND reviewForeground = NULL;
 static BOOL reviewFullscreenAppVisible = TRUE;
 static DWORD reviewFullscreenAppCloaked = 0;
+static BOOL reviewDisplaySimulationEnabled = FALSE;
 
 static HRESULT WINAPI ReviewDwmGetWindowAttribute(HWND window, DWORD attribute, PVOID data, DWORD size)
 {
@@ -66,14 +77,21 @@ static HWND WINAPI ReviewGetForegroundWindow()
 static HMONITOR WINAPI ReviewMonitorFromWindow(HWND window, DWORD flags)
 {
     RECT bounds{};
-    if (reviewWindowedApp && GetWindowRect(window, &bounds))
+    if ((reviewWindowedApp || reviewDisplaySimulationEnabled) && GetWindowRect(window, &bounds))
         return bounds.left < 0 ? reviewLeftDisplay : reviewRightDisplay;
     return MonitorFromWindow(window, flags);
 }
 
+static HMONITOR WINAPI ReviewMonitorFromPoint(POINT point, DWORD flags)
+{
+    if (reviewDisplaySimulationEnabled)
+        return point.x < 0 ? reviewLeftDisplay : reviewRightDisplay;
+    return MonitorFromPoint(point, flags);
+}
+
 static BOOL WINAPI ReviewGetMonitorInfoW(HMONITOR display, LPMONITORINFO info)
 {
-    if (reviewWindowedApp && (display == reviewLeftDisplay || display == reviewRightDisplay))
+    if ((reviewWindowedApp || reviewDisplaySimulationEnabled) && (display == reviewLeftDisplay || display == reviewRightDisplay))
     {
         const LONG left = display == reviewLeftDisplay ? -1600 : 0;
         info->rcMonitor = { left, -400, left + 1600, 500 };
@@ -109,6 +127,7 @@ static DWORD WINAPI ReviewGetWindowThreadProcessId(HWND window, LPDWORD processI
 #define SetWindowPos ReviewSetWindowPos
 #define GetForegroundWindow ReviewGetForegroundWindow
 #define MonitorFromWindow ReviewMonitorFromWindow
+#define MonitorFromPoint ReviewMonitorFromPoint
 #define GetMonitorInfoW ReviewGetMonitorInfoW
 #define IsWindowVisible ReviewIsWindowVisible
 #define GetWindowThreadProcessId ReviewGetWindowThreadProcessId
@@ -120,6 +139,7 @@ static DWORD WINAPI ReviewGetWindowThreadProcessId(HWND window, LPDWORD processI
 #undef SetWindowPos
 #undef GetForegroundWindow
 #undef MonitorFromWindow
+#undef MonitorFromPoint
 #undef GetMonitorInfoW
 #undef IsWindowVisible
 #undef GetWindowThreadProcessId
@@ -132,6 +152,9 @@ static void Check(bool condition, const char* message)
 
 static LRESULT CALLBACK ReviewWindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam)
 {
+	if (reviewRouteTaskbarPaintMessages && window == hTaskBar &&
+		(message == WM_PAINT || message == WM_ERASEBKGND))
+		return (LRESULT)TaskBarProc(window, message, wParam, lParam);
     if (window == hTaskBar && (message == WM_CAPTURECHANGED || message == WM_CANCELMODE || message == WM_DESTROY))
         TaskBarProc(window, message, wParam, lParam);
     return DefWindowProcW(window, message, wParam, lParam);
@@ -166,7 +189,9 @@ static void SetupLayout(bool vertical, bool composition = false, bool fullscreen
     mWidth = 180;
     mHeight = 100;
     wHeight = 14;
-    otleft = ottop = -99999;
+    otleft = ottop = otwidth = otheight = -99999;
+    reviewPositionWindow = NULL;
+    reviewPositionObserved = FALSE;
 }
 
 static void CheckRect(int x, int y, int width, int height)
@@ -177,6 +202,11 @@ static void CheckRect(int x, int y, int width, int height)
     {
         std::printf("  rectangle: %ld,%ld %ldx%ld; expected %d,%d %dx%d\n",
             rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top, x, y, width, height);
+        RECT trayBounds{}; GetWindowRect(hTray, &trayBounds);
+        std::printf("  parent=%p style=%08lx exStyle=%08lx hTray=%p[%ld,%ld,%ld,%ld] hTaskWnd=%p topmost=%d float=%d\n",
+            GetParent(hTaskBar), (DWORD)GetWindowLongPtr(hTaskBar, GWL_STYLE),
+            (DWORD)GetWindowLongPtr(hTaskBar, GWL_EXSTYLE), hTray, trayBounds.left, trayBounds.top, trayBounds.right, trayBounds.bottom, hTaskWnd,
+            TraySave.bMonitorTopmost, TraySave.bMonitorFloat);
         Check(false, "Taskbar position/size is incorrect");
     }
 }
@@ -210,7 +240,93 @@ static void TestArgbResources()
     Check(after <= before, "ARGB rendering leaked GDI objects");
     BeginArgbTextRender(pixels.data(), 0, height, 0);
     Check(!g_argbTextSurface.active, "Invalid ARGB dimensions remained active");
+    ZeroMemory(pixels.data(), pixels.size());
+    RECT firstText{ 1, 1, width / 2, height / 2 };
+    RECT secondText{ width / 2, height / 2, width - 1, height - 1 };
+    SetTextColor(source, RGB(240, 120, 60));
+    BeginArgbTextRender(pixels.data(), width, height, width * 4);
+    Check(TryDrawShadowTextArgb(source, L"FIRST", -1, &firstText, DT_LEFT, RGB(0, 0, 0), FALSE),
+        "First repeated ARGB text pass failed");
+    Check(TryDrawShadowTextArgb(source, L"SECOND", -1, &secondText, DT_LEFT, RGB(0, 0, 0), FALSE),
+        "Second repeated ARGB text pass failed");
+    GdiFlush();
+    bool firstHasColor = false, secondHasColor = false;
+    for (int y = 0; y < height; ++y)
+    {
+        for (int x = 0; x < width; ++x)
+        {
+            const BYTE* pixel = pixels.data() + (static_cast<size_t>(y) * width + x) * 4;
+            if (pixel[3] == 0 || pixel[2] < pixel[1] || pixel[1] < pixel[0])
+                continue;
+            if (x < width / 2 && y < height / 2)
+                firstHasColor = true;
+            if (x >= width / 2 && y >= height / 2)
+                secondHasColor = true;
+        }
+    }
+    Check(firstHasColor && secondHasColor, "Repeated ARGB text passes did not produce fresh colored glyphs");
+    EndArgbTextRender();
     DeleteDC(source);
+}
+
+static void TestTaskbarPaintRendersOneFramePerInvalidation()
+{
+	const BOOL savedTraffic = TraySave.bMonitorTraffic;
+	const BOOL savedUsage = TraySave.bMonitorUsage;
+	const BOOL savedTemperature = TraySave.bMonitorTemperature;
+	const BOOL savedDisk = TraySave.bMonitorDisk;
+	const BOOL savedTime = TraySave.bMonitorTime;
+	const BOOL savedPrice = TraySave.bMonitorPrice;
+	const BOOL savedFuse = TraySave.bMonitorFuse;
+	const BOOL savedFloat = TraySave.bMonitorFloat;
+	const BOOL savedTrayStyle = TraySave.bTrayStyle;
+	const HWND savedWin11Ui = hWin11UI;
+	const BOOL savedRoutePaint = reviewRouteTaskbarPaintMessages;
+	const LONG savedRasterCount = InterlockedCompareExchange(&gTaskBarRasterCount, 0, 0);
+	struct RestorePaintState
+	{
+		BOOL traffic, usage, temperature, disk, time, price, fuse, floating, trayStyle;
+		HWND win11Ui;
+		BOOL routePaint;
+		LONG rasterCount;
+		~RestorePaintState()
+		{
+			TraySave.bMonitorTraffic = traffic;
+			TraySave.bMonitorUsage = usage;
+			TraySave.bMonitorTemperature = temperature;
+			TraySave.bMonitorDisk = disk;
+			TraySave.bMonitorTime = time;
+			TraySave.bMonitorPrice = price;
+			TraySave.bMonitorFuse = fuse;
+			TraySave.bMonitorFloat = floating;
+			TraySave.bTrayStyle = trayStyle;
+			hWin11UI = win11Ui;
+			reviewRouteTaskbarPaintMessages = routePaint;
+			InterlockedExchange(&gTaskBarRasterCount, rasterCount);
+			gTaskBarPaintBeginActive = FALSE;
+			gTaskBarRasterizedDuringPaintBegin = FALSE;
+		}
+	} restore{ savedTraffic, savedUsage, savedTemperature, savedDisk, savedTime, savedPrice,
+		savedFuse, savedFloat, savedTrayStyle, savedWin11Ui, savedRoutePaint, savedRasterCount };
+	TraySave.bMonitorTraffic = TraySave.bMonitorUsage = TraySave.bMonitorTemperature = FALSE;
+	TraySave.bMonitorDisk = TraySave.bMonitorTime = TraySave.bMonitorPrice = FALSE;
+	TraySave.bMonitorFuse = TraySave.bMonitorFloat = FALSE;
+	TraySave.bTrayStyle = TRUE;
+	hWin11UI = NULL;
+	reviewRouteTaskbarPaintMessages = TRUE;
+	MoveWindow(hTaskBar, 0, 0, 180, 28, FALSE);
+
+	LONG before = InterlockedCompareExchange(&gTaskBarRasterCount, 0, 0);
+	InvalidateRect(hTaskBar, NULL, TRUE);
+	TaskBarProc(hTaskBar, WM_PAINT, 0, 0);
+	Check(InterlockedCompareExchange(&gTaskBarRasterCount, 0, 0) == before + 1,
+		"An erase-enabled invalidation rendered the taskbar frame more than once or not at all");
+
+	before = InterlockedCompareExchange(&gTaskBarRasterCount, 0, 0);
+	InvalidateRect(hTaskBar, NULL, FALSE);
+	TaskBarProc(hTaskBar, WM_PAINT, 0, 0);
+	Check(InterlockedCompareExchange(&gTaskBarRasterCount, 0, 0) == before + 1,
+		"A no-erase invalidation did not use the single-render fallback");
 }
 
 static void TestConfiguration()
@@ -389,6 +505,129 @@ static void TestDisplayChangeRebindsShellTaskbar()
 	ShowWindow(hTray, SW_SHOWNA);
 	hMain = NULL;
 	TraySave.bMonitor = FALSE;
+}
+
+static void TestVerticalTaskbarUsesVerticalSpacing()
+{
+	const RECT taskbar{ -1600, -370, -1560, 400 };
+	const RECT tray{ -1600, -400, -1560, 500 };
+	Check(GetTaskbarListInset(taskbar, tray, TRUE, 0, TRUE) == 100,
+		"Vertical taskbar icon spacing was calculated from horizontal coordinates");
+	Check(GetTaskbarListInset(taskbar, tray, FALSE, 0, TRUE) == 0,
+		"Horizontal taskbar spacing unexpectedly used the vertical extent");
+}
+
+static void TestMonitorResizesWhenContentChanges()
+{
+	SetupLayout(false, TRUE);
+	TraySave.bMonitor = TRUE;
+	AdjustWindowPos();
+	RECT initial{};
+	Check(GetWindowRect(hTaskBar, &initial) != FALSE && initial.right - initial.left == 180 && initial.bottom - initial.top == 28,
+		"Initial horizontal taskbar overlay size was incorrect");
+	mWidth = 260;
+	wHeight = 19;
+	AdjustWindowPos();
+	RECT resized{};
+	Check(GetWindowRect(hTaskBar, &resized) != FALSE &&
+		resized.right - resized.left == 260 && resized.bottom - resized.top == 38,
+		"A horizontal taskbar overlay did not resize when width/height changed without moving");
+	SetupLayout(true, TRUE);
+	TraySave.bMonitor = TRUE;
+	AdjustWindowPos();
+	Check(GetWindowRect(hTaskBar, &initial) != FALSE && initial.right - initial.left == 38 && initial.bottom - initial.top == 100,
+		"Initial vertical taskbar overlay size was incorrect");
+	mHeight = 170;
+	AdjustWindowPos();
+	Check(GetWindowRect(hTaskBar, &resized) != FALSE &&
+		resized.right - resized.left == 38 && resized.bottom - resized.top == 170,
+		"A vertical taskbar overlay did not resize when its module height changed");
+}
+
+static void TestSetWHReservesPriceExtremes()
+{
+	const BOOL savedPrice = TraySave.bMonitorPrice;
+	const BOOL savedTraffic = TraySave.bMonitorTraffic;
+	const BOOL savedUsage = TraySave.bMonitorUsage;
+	const BOOL savedTemperature = TraySave.bMonitorTemperature;
+	const BOOL savedDisk = TraySave.bMonitorDisk;
+	const BOOL savedTime = TraySave.bMonitorTime;
+	const BOOL savedTwoFour = TraySave.bTwoFour;
+	const int savedSimple = TraySave.iMonitorSimple;
+	const int savedFontSize = TraySave.TraybarFontSize;
+	const LOGFONT savedFont = TraySave.TraybarFont;
+	TraySave.bMonitorPrice = TRUE;
+	TraySave.bMonitorTraffic = TraySave.bMonitorUsage = FALSE;
+	TraySave.bMonitorTemperature = TraySave.bMonitorDisk = TraySave.bMonitorTime = FALSE;
+	TraySave.bTwoFour = FALSE;
+	TraySave.iMonitorSimple = 0;
+	TraySave.TraybarFontSize = -14;
+	hMain = hTray;
+	SetWH();
+	HDC dc = GetDC(hMain);
+	Check(dc != NULL && hFont != NULL, "Price layout measurement did not create a font");
+	HFONT oldFont = (HFONT)SelectObject(dc, hFont);
+	SIZE size{};
+	Check(GetTextExtentPoint32W(dc, L"99999.99 100000%", 16, &size) != FALSE,
+		"Could not measure the longest rendered price line");
+	Check(wPrice >= size.cx, "Price column is too narrow for long prices or percentage changes");
+	SelectObject(dc, oldFont);
+	ReleaseDC(hMain, dc);
+	TraySave.bMonitorPrice = savedPrice;
+	TraySave.bMonitorTraffic = savedTraffic;
+	TraySave.bMonitorUsage = savedUsage;
+	TraySave.bMonitorTemperature = savedTemperature;
+	TraySave.bMonitorDisk = savedDisk;
+	TraySave.bMonitorTime = savedTime;
+	TraySave.bTwoFour = savedTwoFour;
+	TraySave.iMonitorSimple = savedSimple;
+	TraySave.TraybarFontSize = savedFontSize;
+	TraySave.TraybarFont = savedFont;
+	SetWH();
+}
+
+static void TestFloatingWindowKeepsSavedMonitor()
+{
+    const BOOL previousSimulation = reviewDisplaySimulationEnabled;
+    struct ResetDisplayFixture
+    {
+        BOOL previousSimulation;
+        ~ResetDisplayFixture()
+        {
+            reviewDisplaySimulationEnabled = previousSimulation;
+            TraySave.bMonitorFloat = FALSE;
+            TraySave.bMonitorTopmost = FALSE;
+            bFullScreen = FALSE;
+            g_borderlessFullscreenWindow = NULL;
+            g_appBarFullscreenRoot = NULL;
+            g_appBarFullscreenMonitor = NULL;
+            hWin11UI = NULL;
+            reviewWindowedApp = NULL;
+            reviewForeground = NULL;
+            reviewPositionWindow = NULL;
+            reviewPositionObserved = FALSE;
+            MoveWindow(hTray, -1600, -400, 1600, 40, FALSE);
+        }
+    } reset{ previousSimulation };
+    reviewDisplaySimulationEnabled = TRUE;
+    SetupLayout(false);
+    MoveWindow(hTray, 0, 0, 1600, 40, FALSE);
+    TraySave.bMonitor = TRUE;
+    TraySave.bMonitorFloat = TRUE;
+    TraySave.bMonitorFloatVRow = FALSE;
+    TraySave.dMonitorPoint = { -1500, -300 };
+    MoveWindow(hTaskBar, 0, 0, 100, 40, FALSE);
+    reviewWindowedApp = hTray;
+    reviewForeground = hTray;
+    reviewPositionWindow = hTaskBar;
+    reviewPositionObserved = FALSE;
+    AdjustWindowPos();
+    RECT bounds{};
+    Check(GetWindowRect(hTaskBar, &bounds) != FALSE, "Floating window rectangle is unavailable");
+    Check(reviewPositionObserved && reviewLastPosition.x == -1500 && reviewLastPosition.y == -300,
+        "A saved floating position on the secondary display jumped to the primary display");
+    Check(TraySave.dMonitorPoint.x == -1500 && TraySave.dMonitorPoint.y == -300,
+        "Clamping a floating window changed a valid saved position on the secondary display");
 }
 
 static void TestPopupLayout()
@@ -746,6 +985,21 @@ static void TestTemperatureSamplePublication()
 	TrayData = NULL;
 }
 
+static void TestSecondaryDisplayDoesNotOverwriteGpuSample()
+{
+	TRAYDATA sample{};
+	sample.iTemperature2 = 32;
+	sample.disktime = 87;
+	Check(GetSecondaryMonitorDisplayValue(&sample, FALSE) == 32,
+		"GPU temperature display did not use its own sensor sample");
+	Check(GetSecondaryMonitorDisplayValue(&sample, TRUE) == 87,
+		"Disk activity fallback did not use the disk activity sample");
+	Check(sample.iTemperature2 == 32,
+		"Rendering the disk activity fallback overwrote the shared GPU temperature sample");
+	Check(GetSecondaryMonitorDisplayValue(NULL, TRUE) == 0,
+		"A missing display sample was not handled safely");
+}
+
 static void TestCpuSensorAuthorizationRequestConditions()
 {
 	Check(ShouldAutoLaunchCpuSensorBrokerSetup(TRUE, ERROR_ACCESS_DENIED, FALSE, FALSE, FALSE),
@@ -836,6 +1090,11 @@ int main()
 		{ "Mixed-DPI transition preserves monitor overlay", TestDpiChangeKeepsMonitorVisible },
 		{ "Taskbar child rebuild preserves monitor overlay", TestMissingTaskbarDescendantsKeepOverlayOnDisplay },
 		{ "Display change rebinds replacement taskbar", TestDisplayChangeRebindsShellTaskbar },
+
+        { "Vertical taskbar icon spacing uses top and bottom edges", TestVerticalTaskbarUsesVerticalSpacing },
+        { "Taskbar overlay resizes when content dimensions change", TestMonitorResizesWhenContentChanges },
+        { "Price layout reserves worst-case values", TestSetWHReservesPriceExtremes },
+        { "Floating monitor restores its saved display", TestFloatingWindowKeepsSavedMonitor },
         { "Composition and fullscreen vertical offsets", TestPopupLayout },
 		{ "Borderless fullscreen monitor bounds", TestFullscreenWindowBounds },
 		{ "Stale AppBar fullscreen state recovery", TestStaleAppBarFullscreenRecovery },
@@ -844,9 +1103,11 @@ int main()
         { "CPU sensor broker keeps the temperature row visible", TestCpuTemperatureLayoutAvailability },
 		{ "CPU sensor broker validates sample errors and version status", TestCpuSensorBrokerSampleAndStatus },
         { "Temperature samples publish after providers finish", TestTemperatureSamplePublication },
+        { "Disk activity display preserves the GPU sample", TestSecondaryDisplayDoesNotOverwriteGpuSample },
         { "CPU sensor authorization prompt is automatic and one-time", TestCpuSensorAuthorizationRequestConditions },
 		{ "PawnIO download offer, architecture and worker lifetime", TestPawnIoSetupOfferAndLifetime },
-        { "CPU sensor authorization cannot spawn duplicate prompts", TestCpuSensorAuthorizationIsSerialized }
+        { "CPU sensor authorization cannot spawn duplicate prompts", TestCpuSensorAuthorizationIsSerialized },
+        { "Taskbar paint renders once per invalidation", TestTaskbarPaintRendersOneFramePerInvalidation }
     };
     for (const auto& test : tests)
     {

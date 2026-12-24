@@ -23,6 +23,7 @@
 #include <taskschd.h>
 #include <shellapi.h>
 #pragma comment(lib, "Version.lib")
+extern int otleft, ottop, otwidth, otheight;
 static void ClearNetworkSnapshotUnlocked();
 static void ClearProcessSnapshotUnlocked();
 static BOOL TryReadCpuSensorBrokerState(DWORD* temperatureC, DWORD* lastError);
@@ -425,6 +426,9 @@ static void TraySRuntimeLogFormat(const wchar_t* format, ...)
 // layered dialog.  Keep a small diagnostic counter so a build can prove that
 // the real WM_PAINT path is running and that the ARGB surface contains pixels.
 static volatile LONG gTaskBarPaintCount = 0;
+static volatile LONG gTaskBarRasterCount = 0;
+static BOOL gTaskBarPaintBeginActive = FALSE;
+static BOOL gTaskBarRasterizedDuringPaintBegin = FALSE;
 static BOOL gTaskBarColorKeyed = FALSE;
 
 static void ApplyTaskBarColorKey(COLORREF colorKey)
@@ -575,6 +579,10 @@ static BOOL RenderArgbTextPass(HDC sourceDC, LPCTSTR text, int count, const RECT
 	if (!g_argbTextSurface.active || !g_argbTextSurface.maskDC || !sourceDC)
 		return FALSE;
 	const SIZE_T maskBytes = (SIZE_T)g_argbTextSurface.maskStride * (SIZE_T)g_argbTextSurface.height;
+	// Complete the previous DrawText before the CPU clears and reuses the DIB
+	// memory. GDI batching can otherwise apply an earlier glyph pass after this
+	// direct write and leave stale pixels in the next text mask.
+	GdiFlush();
 	ZeroMemory(g_argbTextSurface.maskBits, maskBytes);
 	HFONT sourceFont = (HFONT)GetCurrentObject(sourceDC, OBJ_FONT);
 	if (!sourceFont)
@@ -584,6 +592,9 @@ static BOOL RenderArgbTextPass(HDC sourceDC, LPCTSTR text, int count, const RECT
 	SetTextColor(g_argbTextSurface.maskDC, RGB(255, 255, 255));
 	RECT drawRect = rect;
 	DrawText(g_argbTextSurface.maskDC, text, count, &drawRect, format);
+	// BlendArgbMask reads the DIB section through a CPU pointer, so the glyph
+	// coverage must be visible before scanning its pixels.
+	GdiFlush();
 	RECT scanRect = rect;
 	InflateRect(&scanRect, 2, 2);
 	BlendArgbMask(scanRect, color);
@@ -828,10 +839,47 @@ static BOOL GetScreenRectSafe(HWND hWnd, LPRECT lpRect, BOOL bTray)
 		return FALSE;
 	MONITORINFO info{};
 	info.cbSize = sizeof(info);
-	if (!GetMonitorInfo(monitor, &info))
+	if (!GetMonitorInfoW(monitor, &info))
 		return FALSE;
 	*lpRect = bTray ? info.rcWork : info.rcMonitor;
 	return TRUE;
+}
+
+static BOOL GetMonitorRectForPoint(POINT point, LPRECT lpRect)
+{
+	if (!lpRect)
+		return FALSE;
+	HMONITOR monitor = MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
+	if (!monitor)
+		return FALSE;
+	MONITORINFO info{};
+	info.cbSize = sizeof(info);
+	if (!GetMonitorInfoW(monitor, &info))
+		return FALSE;
+	*lpRect = info.rcMonitor;
+	return TRUE;
+}
+
+static UINT GetDpiForPoint(POINT point, UINT fallback)
+{
+	HMONITOR monitor = MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
+	if (!monitor)
+		return fallback;
+	typedef HRESULT(WINAPI* GetDpiForMonitorFn)(HMONITOR, int, UINT*, UINT*);
+	static HMODULE shcore = NULL;
+	static GetDpiForMonitorFn getDpiForMonitor = NULL;
+	static BOOL resolved = FALSE;
+	if (!resolved)
+	{
+		shcore = LoadLibraryExW(L"shcore.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+		if (shcore)
+			getDpiForMonitor = reinterpret_cast<GetDpiForMonitorFn>(GetProcAddress(shcore, "GetDpiForMonitor"));
+		resolved = TRUE;
+	}
+	UINT dpiX = 0, dpiY = 0;
+	if (getDpiForMonitor && SUCCEEDED(getDpiForMonitor(monitor, 0, &dpiX, &dpiY)) && dpiY != 0)
+		return dpiY;
+	return fallback;
 }
 
 // Recent Windows 11 taskbars expose several of their child windows through a
@@ -1777,25 +1825,30 @@ static void ConfigureTaskBarWindowMode()
 	const BOOL embedInLegacyTaskbar = ShouldEmbedMonitorInLegacyTaskbar();
 	LONG_PTR oldStyle = GetWindowLongPtr(hTaskBar, GWL_STYLE);
 	LONG_PTR style = oldStyle;
+	HWND desiredParent = embedInLegacyTaskbar ? hTray : NULL;
+	HWND currentParent = GetParent(hTaskBar);
 	if (embedInLegacyTaskbar)
 	{
-		if (IsWindow(hTray) && (GetParent(hTaskBar) != hTray || GetAncestor(hTaskBar, GA_PARENT) != hTray))
-			SetParent(hTaskBar, hTray);
 		style &= ~WS_POPUP;
 		style |= WS_CHILD;
 	}
 	else
 	{
 		// A composition taskbar needs a real top-level popup so DWM can compose
-		// the GDI surface.  Detach only when we know the old parent is the shell;
-		// this avoids accidentally detaching from an unrelated owner.
-		if (IsWindow(hTray) && (GetParent(hTaskBar) == hTray || GetAncestor(hTaskBar, GA_PARENT) == hTray))
-			SetParent(hTaskBar, NULL);
+		// the GDI surface. Change the window style before changing its parent,
+		// which keeps USER's child/top-level invariants consistent.
 		style &= ~WS_CHILD;
 		style |= WS_POPUP;
 	}
 	if (style != oldStyle)
 		SetWindowLongPtr(hTaskBar, GWL_STYLE, style);
+	BOOL parentChanged = FALSE;
+	if (currentParent != desiredParent)
+	{
+		SetLastError(ERROR_SUCCESS);
+		SetParent(hTaskBar, desiredParent);
+		parentChanged = GetLastError() == ERROR_SUCCESS;
+	}
 
 	LONG_PTR oldExStyle = GetWindowLongPtr(hTaskBar, GWL_EXSTYLE);
 	LONG_PTR exStyle = oldExStyle;
@@ -1816,7 +1869,7 @@ static void ConfigureTaskBarWindowMode()
 		SetWindowLongPtr(hTaskBar, GWL_EXSTYLE, exStyle);
 	const BOOL hasTopmostStyle = (oldExStyle & WS_EX_TOPMOST) != 0;
 	const BOOL needsZOrderChange = embedInLegacyTaskbar ? hasTopmostStyle : !hasTopmostStyle;
-	if (style != oldStyle || exStyle != oldExStyle ||
+	if (style != oldStyle || exStyle != oldExStyle || parentChanged ||
 		needsZOrderChange)
 	{
 		SetLastError(ERROR_SUCCESS);
@@ -1828,6 +1881,10 @@ static void ConfigureTaskBarWindowMode()
 		if (!zOrderResult)
 			TraySRuntimeLogFormat(L"TaskBar zorder configure failed hwnd=%p err=%lu",
 				hTaskBar, GetLastError());
+	}
+	if (style != oldStyle || parentChanged)
+	{
+		otleft = ottop = otwidth = otheight = -1;
 	}
 	if (!TraySave.bMonitorFloat && !bFullScreen && !IsWin11ArgbTaskBar())
 	{
@@ -4896,6 +4953,21 @@ BOOL Find(IAccessible* paccParent, int iRole, IAccessible** paccChild)//查找�
 }
 int oleft=0, otop=0;
 int iIconsWidth=0;
+static int GetTaskbarListInset(const RECT& taskRect, const RECT& trayRect, BOOL vertical,
+	int monitorInset, BOOL monitorAtLeadingEdge)
+{
+	int leading = vertical ? taskRect.top - trayRect.top : taskRect.left - trayRect.left;
+	int trailing = vertical ? trayRect.bottom - taskRect.bottom : trayRect.right - taskRect.right;
+	if (monitorInset > 0)
+	{
+		if (monitorAtLeadingEdge)
+			leading += monitorInset;
+		else
+			trailing += monitorInset;
+	}
+	return leading > trailing ? leading : trailing;
+}
+
 void SetTaskBarPos(HWND hTaskListWnd, HWND hTrayWnd, HWND hTaskWnd, HWND hReBarWnd, BOOL bMainTray)//设置任务栏图标位置
 {
 	if (!IsWindow(hTaskListWnd) || !IsWindow(hTrayWnd) || !IsWindow(hTaskWnd) || !IsWindow(hReBarWnd))
@@ -4985,7 +5057,8 @@ void SetTaskBarPos(HWND hTaskListWnd, HWND hTrayWnd, HWND hTaskWnd, HWND hReBarW
 	}
 	else
 		return;
-	iIconsWidth = tWidth;
+	if (bMainTray)
+		iIconsWidth = tWidth;
 	if (tWidth <= 0 || tHeight <= 0)
 		return;
 	RECT lrc, src, trc;
@@ -4996,38 +5069,12 @@ void SetTaskBarPos(HWND hTaskListWnd, HWND hTrayWnd, HWND hTaskWnd, HWND hReBarW
 		Vertical = TRUE;
 	SendMessage(hReBarWnd, WM_SETREDRAW, TRUE, 0);
 	int lr, tb;
-	if (Vertical)
-	{
-		int t = trc.left - src.left;
-		int b = src.bottom - trc.bottom;
-		if (bMainTray && TraySave.bMonitor && TraySave.bMonitorFloat == FALSE)
-		{
-			if (TraySave.bMonitorLeft == FALSE)
-				b += mHeight;
-			else
-				t += mHeight;
-		}
-		if (t > b)
-			tb = t;
-		else
-			tb = b;
-	}
-	else
-	{
-		int l = trc.left - src.left;
-		int r = src.right - trc.right;
-		if (TraySave.bMonitor && bMainTray && TraySave.bMonitorFloat == FALSE)
-		{
-			if (TraySave.bMonitorLeft == FALSE)
-				r += mWidth;
-			else
-				l += mWidth;
-		}
-		if (l > r)
-			lr = l;
-		else
-			lr = r;
-	}
+	int monitorInset = 0;
+	BOOL monitorAtLeadingEdge = TraySave.bMonitorLeft;
+	if (bMainTray && TraySave.bMonitor && !TraySave.bMonitorFloat)
+		monitorInset = Vertical ? mHeight : mWidth;
+	lr = GetTaskbarListInset(trc, src, FALSE, monitorInset, monitorAtLeadingEdge);
+	tb = GetTaskbarListInset(trc, src, TRUE, monitorInset, monitorAtLeadingEdge);
 	int nleft, ntop;
 	if ((TraySave.iPos == 2 || (Vertical == FALSE && tWidth >= trc.right - trc.left - lr) || (Vertical && tHeight >= trc.bottom - trc.top - tb)) && TraySave.iPos != 0)
 	{
@@ -5079,19 +5126,41 @@ void SetTaskBarPos(HWND hTaskListWnd, HWND hTrayWnd, HWND hTaskWnd, HWND hReBarW
 	{
 		if (bMainTray)
 			otop = ntop;
-		SetWindowPos(hTaskListWnd, 0, 0, ntop, lrc.right - lrc.left, lrc.bottom - lrc.top, SWP_NOSIZE | SWP_ASYNCWINDOWPOS | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSENDCHANGING);
+		POINT current{ lrc.left, lrc.top };
+		MapWindowPoints(NULL, GetParent(hTaskListWnd), &current, 1);
+		if (current.y != ntop)
+			SetWindowPos(hTaskListWnd, 0, 0, ntop, lrc.right - lrc.left, lrc.bottom - lrc.top,
+				SWP_NOSIZE | SWP_ASYNCWINDOWPOS | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSENDCHANGING);
 	}
 	else
 	{
 		if (bMainTray)
 			oleft = nleft;
-		SetWindowPos(hTaskListWnd, 0, nleft, 0, lrc.right - lrc.left, lrc.bottom - lrc.top, SWP_NOSIZE | SWP_ASYNCWINDOWPOS | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSENDCHANGING);
+		POINT current{ lrc.left, lrc.top };
+		MapWindowPoints(NULL, GetParent(hTaskListWnd), &current, 1);
+		if (current.x != nleft)
+			SetWindowPos(hTaskListWnd, 0, nleft, 0, lrc.right - lrc.left, lrc.bottom - lrc.top,
+				SWP_NOSIZE | SWP_ASYNCWINDOWPOS | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSENDCHANGING);
 	}
-	if (TraySave.iPos != 0)
-		SendMessage(hReBarWnd, WM_SETREDRAW, FALSE, 0);
 	ShowWindow(hTaskWnd, SW_SHOWNOACTIVATE);
 }
 int otleft, ottop;
+int otwidth = -1, otheight = -1;
+static int MeasureTextWidth(HDC dc, LPCWSTR text)
+{
+	if (!dc || !text || !text[0])
+		return 0;
+	SIZE size{};
+	if (!GetTextExtentPoint32W(dc, text, lstrlenW(text), &size) || size.cx < 0)
+		return 0;
+	return size.cx;
+}
+
+static int MeasureLabelValueWidth(HDC dc, LPCWSTR label, LPCWSTR value)
+{
+	return MeasureTextWidth(dc, label) + MeasureTextWidth(dc, value) + wSpace;
+}
+
 void SetWH()
 {
 	mWidth = 0;
@@ -5125,22 +5194,16 @@ void SetWH()
 	wHeight = tSize.cy > 0 ? tSize.cy : 1;
 	if (TraySave.bMonitorTraffic)
 	{
-		if (TraySave.iMonitorSimple == 1)
-		{
-			WCHAR szT[] = L"M↓:8.88";
-			::GetTextExtentPoint(mdc, szT, lstrlen(szT), &tSize);
-		}
-		else if (TraySave.iMonitorSimple == 2)
-		{
-			WCHAR szT[] = L"M8.88";
-			::GetTextExtentPoint(mdc, szT, lstrlen(szT), &tSize);
-		}
-		else
-		{
-			wsprintf(sz, L"M%s8.88", TraySave.szTrafficOut);
-			::GetTextExtentPoint(mdc, sz, lstrlen(sz), &tSize);
-		}
-		wTraffic = tSize.cx + wSpace;
+		WCHAR maxTraffic[24] = {};
+		GetTrafficStr(maxTraffic, ~(ULONG64)0, HIWORD(TraySave.iUnit), LOWORD(TraySave.iUnit));
+		LPCWSTR trafficInLabel = TraySave.iMonitorSimple == 1 ? L"↓:" :
+			(TraySave.iMonitorSimple == 2 ? L"" : TraySave.szTrafficIn);
+		LPCWSTR trafficOutLabel = TraySave.iMonitorSimple == 1 ? L"↑:" :
+			(TraySave.iMonitorSimple == 2 ? L"" : TraySave.szTrafficOut);
+		wTraffic = MeasureLabelValueWidth(mdc, trafficInLabel, maxTraffic);
+		int outTrafficWidth = MeasureLabelValueWidth(mdc, trafficOutLabel, maxTraffic);
+		if (outTrafficWidth > wTraffic)
+			wTraffic = outTrafficWidth;
 		mWidth += wTraffic;
 		mHeight += wHeight * 2;
 	}
@@ -5148,16 +5211,25 @@ void SetWH()
 		wTraffic = 0;
 	if (TraySave.bMonitorUsage)
 	{
+		WCHAR cpuUsage[8] = {}, memUsage[8] = {};
 		if (TraySave.iMonitorSimple == 1)
-			::GetTextExtentPoint(mdc, L"88%", lstrlen(L"88%"), &tSize);
+			lstrcpyW(cpuUsage, L"100%");
 		else if (TraySave.iMonitorSimple == 2)
-			::GetTextExtentPoint(mdc, L"88", lstrlen(L"88"), &tSize);
+			lstrcpyW(cpuUsage, L"100");
 		else
-		{
-			wsprintf(sz, L"%s88%s", TraySave.szUsageMEM, TraySave.szUsageMEMUnit);
-			::GetTextExtentPoint(mdc, sz, lstrlen(sz), &tSize);
-		}
-		wUsage = tSize.cx + wSpace;
+			wsprintfW(cpuUsage, L"100%s", TraySave.szUsageCPUUnit);
+		if (TraySave.iMonitorSimple == 1)
+			lstrcpyW(memUsage, L"100%");
+		else if (TraySave.iMonitorSimple == 2)
+			lstrcpyW(memUsage, L"100");
+		else
+			wsprintfW(memUsage, L"100%s", TraySave.szUsageMEMUnit);
+		LPCWSTR cpuLabel = TraySave.iMonitorSimple == 0 ? TraySave.szUsageCPU : L"";
+		LPCWSTR memLabel = TraySave.iMonitorSimple == 0 ? TraySave.szUsageMEM : L"";
+		wUsage = MeasureLabelValueWidth(mdc, cpuLabel, cpuUsage);
+		int memoryWidth = MeasureLabelValueWidth(mdc, memLabel, memUsage);
+		if (memoryWidth > wUsage)
+			wUsage = memoryWidth;
 		mWidth += wUsage;
 		mHeight += wHeight * 2;
 	}
@@ -5165,16 +5237,25 @@ void SetWH()
 		wUsage = 0;
 	if (TraySave.bMonitorTemperature)
 	{
+		WCHAR cpuTemperature[16] = {}, gpuTemperature[16] = {};
 		if (TraySave.iMonitorSimple == 1)
-			::GetTextExtentPoint(mdc, L"88℃", lstrlen(L"88℃"), &tSize);
+			lstrcpyW(cpuTemperature, L"255℃");
 		else if (TraySave.iMonitorSimple == 2)
-			::GetTextExtentPoint(mdc, L"88", lstrlen(L"88"), &tSize);
+			lstrcpyW(cpuTemperature, L"255");
 		else
-		{
-			wsprintf(sz, L"%s88%s", TraySave.szTemperatureGPU, TraySave.szTemperatureGPUUnit);
-			::GetTextExtentPoint(mdc, sz, lstrlen(sz), &tSize);
-		}
-		wTemperature = tSize.cx + wSpace;
+			wsprintfW(cpuTemperature, L"255%s", TraySave.szTemperatureCPUUnit);
+		if (TraySave.iMonitorSimple == 1)
+			lstrcpyW(gpuTemperature, L"255℃");
+		else if (TraySave.iMonitorSimple == 2)
+			lstrcpyW(gpuTemperature, L"255");
+		else
+			wsprintfW(gpuTemperature, L"255%s", TraySave.szTemperatureGPUUnit);
+		LPCWSTR cpuTemperatureLabel = TraySave.iMonitorSimple == 0 ? TraySave.szTemperatureCPU : L"";
+		LPCWSTR gpuTemperatureLabel = TraySave.iMonitorSimple == 0 ? TraySave.szTemperatureGPU : L"";
+		wTemperature = MeasureLabelValueWidth(mdc, cpuTemperatureLabel, cpuTemperature);
+		int gpuTemperatureWidth = MeasureLabelValueWidth(mdc, gpuTemperatureLabel, gpuTemperature);
+		if (gpuTemperatureWidth > wTemperature)
+			wTemperature = gpuTemperatureWidth;
 		mWidth += wTemperature;
 		if (bRing0)
 			mHeight += wHeight * 2;
@@ -5185,22 +5266,14 @@ void SetWH()
 		wTemperature = 0;
 	if (TraySave.bMonitorDisk)
 	{
-		if (TraySave.iMonitorSimple == 1)
-		{
-			WCHAR szT[] = L" MR:8.88";
-			::GetTextExtentPoint(mdc, szT, lstrlen(szT), &tSize);
-		}
-		else if (TraySave.iMonitorSimple == 2)
-		{
-			WCHAR szT[] = L" M8.88";
-			::GetTextExtentPoint(mdc, szT, lstrlen(szT), &tSize);
-		}
-		else
-		{
-			wsprintf(sz, L" M%s8.88", TraySave.szDiskReadSec);
-			::GetTextExtentPoint(mdc, sz, lstrlen(sz), &tSize);
-		}
-		wDisk = tSize.cx + wSpace;
+		LPCWSTR diskReadLabel = TraySave.iMonitorSimple == 1 ? L"R:" :
+			(TraySave.iMonitorSimple == 2 ? L"" : TraySave.szDiskReadSec);
+		LPCWSTR diskWriteLabel = TraySave.iMonitorSimple == 1 ? L"X:" :
+			(TraySave.iMonitorSimple == 2 ? L"" : TraySave.szDiskWriteSec);
+		wDisk = MeasureLabelValueWidth(mdc, diskReadLabel, L"21474836G");
+		int diskWriteWidth = MeasureLabelValueWidth(mdc, diskWriteLabel, L"21474836G");
+		if (diskWriteWidth > wDisk)
+			wDisk = diskWriteWidth;
 		if (hOHMA&&TraySave.bMonitorTemperature)
 		{
 			if (TraySave.bMonitorFloatVRow && TraySave.bMonitorFloat)
@@ -5226,7 +5299,10 @@ void SetWH()
 		wTime = 0;
 	if (TraySave.bMonitorPrice)
 	{
-		::GetTextExtentPoint(mdc, L"99999.8 8.88%", lstrlen(L"99999.8 8.88%"), &tSize);
+		// DrawPrice can display an 8-digit last-price string and a 6-digit
+		// percentage (100000%) after applying its safety clamp. Reserve enough
+		// width for both fields before the first live sample arrives.
+		::GetTextExtentPoint(mdc, L"99999.99 100000%", lstrlen(L"99999.99 100000%"), &tSize);
 		wPrice = tSize.cx + wSpace;
 		if (TraySave.bTwoFour)
 		{
@@ -5249,6 +5325,8 @@ void SetWH()
 	ReleaseDC(hMain, mdc);
 	ottop = -1;
 	otleft = -1;
+	otwidth = -1;
+	otheight = -1;
 }
 void AdjustWindowPos()//设置信息窗口位置大小
 {	
@@ -5282,11 +5360,23 @@ void AdjustWindowPos()//设置信息窗口位置大小
 			ShowWindow(hPrice, SW_HIDE);
 		return;
 	}
-	int dpi = pGetDpiForWindow(hTray);
-	if (dpi != iDPI && dpi != 0)
+	UINT dpi = iDPI > 0 ? (UINT)iDPI : 96;
+	if (TraySave.bMonitorFloat)
+		dpi = GetDpiForPoint(TraySave.dMonitorPoint, dpi);
+	else
 	{
-		iDPI = dpi;
-		SendMessage(hMain, WM_DPICHANGED, dpi, dpi);
+		UINT trayDpi = pGetDpiForWindow(hTray);
+		if (trayDpi != 0)
+			dpi = trayDpi;
+	}
+	if (dpi != 0 && dpi != (UINT)iDPI)
+	{
+		iDPI = (int)dpi;
+		SetWH();
+		if (IsWindow(hTaskBar))
+			InvalidateRect(hTaskBar, NULL, FALSE);
+		if (IsWindow(hTime))
+			InvalidateRect(hTime, NULL, FALSE);
 	}
 	if (IsWindow(hTaskBar) == FALSE)
 		OpenTaskBar();
@@ -5298,7 +5388,7 @@ void AdjustWindowPos()//设置信息窗口位置大小
 	if (TraySave.bMonitorFloat)
 	{
 		RECT ScreenRect{};
-		if (!GetScreenRectSafe(hTaskBar, &ScreenRect, FALSE))
+		if (!GetMonitorRectForPoint(TraySave.dMonitorPoint, &ScreenRect))
 			return;
 		if (TraySave.bMonitorFloatVRow)
 		{
@@ -5505,7 +5595,8 @@ void AdjustWindowPos()//设置信息窗口位置大小
 			if (hWin11UI)
 				ntop += 1;
 */
-			if (nleft != otleft || ottop != ntop)
+			const int windowWidth = mWidth > 0 ? mWidth : 1;
+			if (nleft != otleft || ntop != ottop || windowWidth != otwidth || h != otheight)
 			{
 				/*
 							HDC hdc = GetDC(hTaskBar);
@@ -5518,13 +5609,15 @@ void AdjustWindowPos()//设置信息窗口位置大小
 				*/
 				otleft = nleft;
 				ottop = ntop;
+				otwidth = windowWidth;
+				otheight = h;
 				//			::InvalidateRect(hTaskBar, NULL, TRUE);
 				//			if (!hWin11UI)
 				if (hWin11UI != NULL && !ShouldHideMonitorForFullscreen())
-					SetWindowPos(hTaskBar, HWND_TOPMOST, nleft, ntop, mWidth > 0 ? mWidth : 1, h,
+					SetWindowPos(hTaskBar, HWND_TOPMOST, nleft, ntop, windowWidth, h,
 						SWP_NOACTIVATE | SWP_SHOWWINDOW);
 				else
-					MoveWindow(hTaskBar, nleft, ntop, mWidth > 0 ? mWidth : 1, h, TRUE);
+					MoveWindow(hTaskBar, nleft, ntop, windowWidth, h, TRUE);
 				
 				//			else
 				//				SetWindowPos(hTaskBar, HWND_TOPMOST, nleft, ntop, mWidth, h, SWP_NOACTIVATE | SWP_NOREDRAW | SWP_SHOWWINDOW);
@@ -5532,8 +5625,8 @@ void AdjustWindowPos()//设置信息窗口位置大小
 			//		else if(hWin11UI)
 			//			SetWindowPos(hTaskBar, HWND_TOPMOST, nleft, ntop, mWidth, h, SWP_NOACTIVATE|SWP_NOREDRAW|SWP_NOSIZE|SWP_NOMOVE|SWP_SHOWWINDOW);
 			if (hWin11UI != NULL && !ShouldHideMonitorForFullscreen())
-				SetWindowPos(hTaskBar, HWND_TOPMOST, nleft, ntop, mWidth, h,
-					SWP_NOACTIVATE | SWP_SHOWWINDOW);
+				SetWindowPos(hTaskBar, HWND_TOPMOST, 0, 0, 0, 0,
+					SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
 		}
 		else
 		{
@@ -5556,7 +5649,7 @@ void AdjustWindowPos()//设置信息窗口位置大小
 			if (w <= 0)
 				w = 1;
 			int verticalHeight = mHeight > 0 ? mHeight : 1;
-			if (ntop != ottop || otleft != nleft)
+			if (ntop != ottop || nleft != otleft || w != otwidth || verticalHeight != otheight)
 			{
 				/*
 							HDC hdc = GetDC(hTaskBar);
@@ -5569,6 +5662,8 @@ void AdjustWindowPos()//设置信息窗口位置大小
 				*/
 				ottop = ntop;
 				otleft = nleft;
+				otwidth = w;
+				otheight = verticalHeight;
 				MoveWindow(hTaskBar, nleft, ntop, w, verticalHeight, TRUE);
 			}
 		}
@@ -5589,7 +5684,6 @@ void AdjustWindowPos()//设置信息窗口位置大小
 		{
 			if (GetAncestor(hTime, GA_PARENT) != hTrayClockWnd)
 			{
-				Sleep(1000);
 				DestroyWindow(hTime);
 //				SetParent(hTime, hTrayClockWnd);
 			}
@@ -5610,9 +5704,10 @@ void AdjustWindowPos()//设置信息窗口位置大小
 		}
 		else
 		{
-			if (GetAncestor(hTime, GA_PARENT) != hTray)
+			if (VTray)
+				ShowWindow(hTime, SW_HIDE);
+			else if (GetAncestor(hTime, GA_PARENT) != hTray)
 			{
-				Sleep(1000);
 				DestroyWindow(hTime);
 //				SetParent(hTime, hTray);
 			}
@@ -5621,7 +5716,9 @@ void AdjustWindowPos()//设置信息窗口位置大小
 				RECT rc{};
 				if (!GetWindowRect(hTray, &rc))
 					return;
-				SetWindowPos(hTime, NULL, rc.right - rc.left - ((rc.bottom - rc.top) * 153/100), 1, rc.bottom - rc.top, (rc.bottom - rc.top-2) / 2, SWP_NOACTIVATE | SWP_NOREDRAW);
+				SetWindowPos(hTime, NULL, rc.right - rc.left - ((rc.bottom - rc.top) * 153/100), 1,
+					rc.bottom - rc.top, (rc.bottom - rc.top-2) / 2,
+					SWP_NOACTIVATE | SWP_NOREDRAW | SWP_SHOWWINDOW);
 			}
 		}
 	}
@@ -6833,6 +6930,13 @@ INT_PTR CALLBACK TimeProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lParam)
 	return FALSE;
 }
 
+static DWORD GetSecondaryMonitorDisplayValue(const TRAYDATA* data, BOOL displayDiskActivity)
+{
+	if (!data)
+		return 0;
+	return displayDiskActivity ? data->disktime : data->iTemperature2;
+}
+
 INT_PTR CALLBACK TaskBarProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lParam)//任务栏信息窗口过程
 {
 	switch (message)
@@ -7144,19 +7248,23 @@ INT_PTR CALLBACK TaskBarProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lPar
 	case WM_PAINT:
 	{
 		PAINTSTRUCT ps{};
+		gTaskBarRasterizedDuringPaintBegin = FALSE;
+		gTaskBarPaintBeginActive = TRUE;
 		HDC paintDC = BeginPaint(hDlg, &ps);
+		gTaskBarPaintBeginActive = FALSE;
 		if (paintDC)
 		{
 			LONG paintCount = InterlockedIncrement(&gTaskBarPaintCount);
 			if (paintCount <= 12 || (paintCount % 60) == 0)
 				TraySRuntimeLogFormat(L"TaskBar WM_PAINT hwnd=%p count=%ld rect=%ld,%ld,%ld,%ld",
 					hDlg, paintCount, ps.rcPaint.left, ps.rcPaint.top, ps.rcPaint.right, ps.rcPaint.bottom);
-			// The renderer below historically lived in WM_ERASEBKGND.  Invoke it
-			// from the actual paint notification as well; layered popups otherwise
-			// can remain empty until Explorer sends a mouse-driven repaint.
-			SendMessage(hDlg, WM_ERASEBKGND, (WPARAM)paintDC, 0);
-			EndPaint(hDlg, &ps);
+			// BeginPaint may already have synchronously rendered WM_ERASEBKGND.
+			// Reuse that frame instead of uploading a second copy. When the update
+			// region did not request an erase, render once here as a fallback.
+			if (!gTaskBarRasterizedDuringPaintBegin)
+				SendMessage(hDlg, WM_ERASEBKGND, (WPARAM)paintDC, 0);
 		}
+		EndPaint(hDlg, &ps);
 		return TRUE;
 	}
 	case WM_CONTEXTMENU:
@@ -7458,6 +7566,13 @@ INT_PTR CALLBACK TaskBarProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lPar
 				DeleteDC(mdc);
 				return TRUE;
 			}
+			// Count completed frame setup for every render path, including the
+			// explicit WM_ERASEBKGND fallback used when BeginPaint did not request
+			// an erase. BeginPaint only needs the flag to avoid rendering this same
+			// update region a second time.
+			if (gTaskBarPaintBeginActive)
+				gTaskBarRasterizedDuringPaintBegin = TRUE;
+			InterlockedIncrement(&gTaskBarRasterCount);
 			if (argbSurface && argbBits)
 			{
 				DWORD imageSize = 0;
@@ -7648,6 +7763,11 @@ INT_PTR CALLBACK TaskBarProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lPar
 				}
 				if (TraySave.bMonitorTemperature)
 				{
+					const BOOL displayDiskActivity = hATIDLL == NULL && hNVDLL == NULL &&
+						TraySave.bMonitorDisk && !hOHMA && !HasAcpiTemperaturePath();
+					const DWORD secondaryDisplayValue = GetSecondaryMonitorDisplayValue(TrayData, displayDiskActivity);
+					const int lowerThresholdIndex = displayDiskActivity ? 6 : 2;
+					const int upperThresholdIndex = displayDiskActivity ? 7 : 3;
 					RECT crc = rc;
 					if (VTray)
 					{
@@ -7714,26 +7834,24 @@ INT_PTR CALLBACK TaskBarProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lPar
 						else
 							crc.bottom += (crc.bottom - crc.top);
 					}
-					if (hATIDLL == NULL && hNVDLL == NULL && TraySave.bMonitorDisk&&!hOHMA&&!HasAcpiTemperaturePath()&&TrayData->disktime!=0)//如果没有独立显卡则显示磁盘使用率
-						TrayData->iTemperature2 = TrayData->disktime;
-					if (TrayData->iTemperature2 <= TraySave.dNumValues[2])
+					if (secondaryDisplayValue <= TraySave.dNumValues[lowerThresholdIndex])
 						rgb = TraySave.cMonitorColor[4];
-					else if (TrayData->iTemperature2 <= TraySave.dNumValues[3])
+					else if (secondaryDisplayValue <= TraySave.dNumValues[upperThresholdIndex])
 						rgb = TraySave.cMonitorColor[5];
 					else
 						rgb = TraySave.cMonitorColor[6];
 					SetTextColor(mdc, rgb);
-					if (hATIDLL == NULL && hNVDLL == NULL && TraySave.bMonitorDisk&&!hOHMA&&!HasAcpiTemperaturePath())
+					if (displayDiskActivity)
 					{
 						if (TraySave.iMonitorSimple == 0)
 						{
 							DrawShadowText(mdc, TraySave.szDiskName, lstrlen(TraySave.szDiskName), &crc, DT_LEFT | DT_VCENTER | DT_SINGLELINE, bColor, bShadow);
-							wsprintf(sz, L"%.2d%s" , TrayData->iTemperature2, TraySave.szUsageMEMUnit);
+							wsprintf(sz, L"%.2d%s" , secondaryDisplayValue, TraySave.szUsageMEMUnit);
 						}
 						else if (TraySave.iMonitorSimple == 1)
-							wsprintf(sz, L"%.2d%%", TrayData->iTemperature2);
+							wsprintf(sz, L"%.2d%%", secondaryDisplayValue);
 						else
-							wsprintf(sz, L"%.2d", TrayData->iTemperature2);
+							wsprintf(sz, L"%.2d", secondaryDisplayValue);
 					}
 					else
 					{
@@ -7743,24 +7861,24 @@ INT_PTR CALLBACK TaskBarProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lPar
 							// A zero GPU value means that the active driver exposed no
 							// temperature sensor.  Do not render it as 00℃, which looks
 							// like a real measurement; use an explicit unavailable marker.
-							if (TrayData->iTemperature2 == 0)
+							if (secondaryDisplayValue == 0)
 								wsprintf(sz, L"--");
 							else
-								wsprintf(sz, L"%.2d%s", TrayData->iTemperature2, TraySave.szTemperatureGPUUnit);
+								wsprintf(sz, L"%.2d%s", secondaryDisplayValue, TraySave.szTemperatureGPUUnit);
 						}
 						else if (TraySave.iMonitorSimple == 1)
 						{
-							if (TrayData->iTemperature2 == 0)
+							if (secondaryDisplayValue == 0)
 								wsprintf(sz, L"--");
 							else
-								wsprintf(sz, L"%.2d℃", TrayData->iTemperature2);
+								wsprintf(sz, L"%.2d℃", secondaryDisplayValue);
 						}
 						else
 						{
-							if (TrayData->iTemperature2 == 0)
+							if (secondaryDisplayValue == 0)
 								wsprintf(sz, L"--");
 							else
-								wsprintf(sz, L"%.2d", TrayData->iTemperature2);
+								wsprintf(sz, L"%.2d", secondaryDisplayValue);
 						}
 					}
 					DrawShadowText(mdc, sz, lstrlen(sz), &crc, DT_RIGHT | DT_VCENTER | DT_SINGLELINE, bColor, bShadow);
