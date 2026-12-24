@@ -71,7 +71,9 @@ static HRESULT WINAPI ReviewDwmGetWindowAttribute(HWND window, DWORD attribute, 
 
 static HWND WINAPI ReviewGetForegroundWindow()
 {
-    return reviewWindowedApp ? reviewForeground : GetForegroundWindow();
+    // Every test owns its foreground state, including the default NULL state.
+    // Falling back to the desktop makes layout tests depend on the user's app.
+    return reviewForeground;
 }
 
 static HMONITOR WINAPI ReviewMonitorFromWindow(HWND window, DWORD flags)
@@ -177,12 +179,14 @@ static void SetupLayout(bool vertical, bool composition = false, bool fullscreen
     TraySave.bNear = FALSE;
     TraySave.bMonitorLeft = TRUE;
     bFullScreen = fullscreen;
+    g_borderlessFullscreenWindow = NULL;
+    g_appBarFullscreenRoot = NULL;
+    g_appBarFullscreenMonitor = NULL;
+    reviewForeground = NULL;
     hWin11UI = composition ? hTray : NULL;
     MoveWindow(hTray, -1600, -400, vertical ? 40 : 1600, vertical ? 900 : 40, FALSE);
-    // Keep the real desktop foreground window from making the product's
-    // borderless-fullscreen detector suppress these isolated layout fixtures.
+    // Child visibility requires a visible parent, without changing desktop focus.
     ShowWindow(hTray, SW_SHOWNA);
-    SetForegroundWindow(hTray);
     MoveWindow(hTaskWnd, vertical ? 0 : 12, vertical ? 20 : 0,
         vertical ? 40 : 1200, vertical ? 750 : 40, FALSE);
     MoveWindow(hTaskListWnd, 0, 0, 600, 40, FALSE);
@@ -192,6 +196,24 @@ static void SetupLayout(bool vertical, bool composition = false, bool fullscreen
     otleft = ottop = otwidth = otheight = -99999;
     reviewPositionWindow = NULL;
     reviewPositionObserved = FALSE;
+}
+
+static void TestForegroundIsolation()
+{
+    struct RestoreForeground
+    {
+        HWND previous;
+        ~RestoreForeground() { reviewForeground = previous; }
+    } restore{ reviewForeground };
+    reviewForeground = NULL;
+    Check(ReviewGetForegroundWindow() == NULL,
+        "Default foreground fixture leaked the real desktop foreground window");
+    reviewForeground = hTray;
+    Check(ReviewGetForegroundWindow() == hTray,
+        "Foreground fixture ignored an explicitly selected window");
+    reviewForeground = NULL;
+    Check(ReviewGetForegroundWindow() == NULL,
+        "Clearing the foreground fixture restored the real desktop foreground");
 }
 
 static void CheckRect(int x, int y, int width, int height)
@@ -637,18 +659,18 @@ static void TestPopupLayout()
     AdjustWindowPos();
     CheckRect(-1582, -397, 38, 100);
     SetupLayout(true, false, true);
-    ShowWindow(hTaskBar, SW_SHOW);
+    ShowWindow(hTaskBar, SW_SHOWNOACTIVATE);
     AdjustWindowPos();
     Check(!IsWindowVisible(hTaskBar),
         "Fullscreen monitor overlay remained visible when topmost was disabled");
 	TraySave.bMonitorFloat = TRUE;
-	ShowWindow(hTaskBar, SW_SHOW);
+	ShowWindow(hTaskBar, SW_SHOWNOACTIVATE);
 	AdjustWindowPos();
 	Check(!IsWindowVisible(hTaskBar),
 		"Fullscreen monitor overlay remained visible for a floating custom-position layout");
 	TraySave.bMonitorFloat = FALSE;
 	TraySave.bMonitorTopmost = TRUE;
-	ShowWindow(hTaskBar, SW_SHOW);
+	ShowWindow(hTaskBar, SW_SHOWNOACTIVATE);
 	AdjustWindowPos();
 	Check(IsWindowVisible(hTaskBar),
 		"Topmost preference did not keep the monitor visible during fullscreen");
@@ -658,9 +680,8 @@ static void TestPopupLayout()
     bFullScreen = FALSE;
     g_borderlessFullscreenWindow = NULL;
     TraySave.bMonitor = TRUE;
-    ShowWindow(hTray, SW_SHOW);
+    ShowWindow(hTray, SW_SHOWNOACTIVATE);
     hMain = hTray;
-    SetForegroundWindow(hTray);
     AdjustWindowPos();
     Check(IsWindowVisible(hTaskBar), "Monitor overlay remained hidden after fullscreen ended");
     CheckRect(-1582, -397, 38, 100);
@@ -1081,6 +1102,7 @@ int main()
     int failures = 0;
     struct Test { const char* name; void (*run)(); };
     const Test tests[] = {
+        { "Foreground fixtures are isolated from the desktop", TestForegroundIsolation },
         { "ARGB text and GDI lifetime", TestArgbResources },
         { "Configuration bounds and round trip", TestConfiguration },
         { "Ctrl drag cursor deltas and save", TestDrag },

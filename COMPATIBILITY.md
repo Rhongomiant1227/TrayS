@@ -85,6 +85,17 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\build-portable-compa
 
 它只使用 `.buildtools\llvm-mingw`，把中间文件写入 `.build-native\`，输出 `dist\TrayS-compat-win11-x64\TrayS-compat-win11-x64.exe` 及其构建说明。删除整个仓库会同时删除这套工具和中间文件；该构建不包含 LibreHardwareMonitor 或任何内核驱动。
 
+## 1.7.14 显示回归验证
+
+本版保留 1.7.13 的多屏与任务栏重建恢复逻辑，并补充副屏浮窗坐标恢复、内容尺寸变化、竖向任务栏间距、ARGB 文本和单次重绘的自动化回归。原生测试夹具使用独立窗口与受控前台状态，不会抢占用户的桌面焦点。
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\test-native-regression.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\test-update-applier.ps1 -CandidatePath .\dist\TrayS_1.7.14_x64\TrayS.exe
+```
+
+发布前 27 组原生回归连续运行 30 轮通过，覆盖模拟多屏、负坐标、DPI 变化、任务栏重建与全屏切换。更新器通过包含空格路径的安装模拟，以及替换文件后注入故障的完整回滚模拟。多屏与混合 DPI 使用隔离模拟，尚未覆盖所有真实显示器组合、Windows build、远程桌面和睡眠唤醒场景。
+
 ## 只读环境诊断
 
 如果程序在某台机器上没有出现在任务栏或温度栏为空，可在仓库根目录运行：
